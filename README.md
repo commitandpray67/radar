@@ -256,8 +256,18 @@ Parsed demos are cached in SQLite (`backend/data/demos.db`).
 The cache also stores team sessions and team-organizer associations.
 
 When parser logic changes, `PARSER_VERSION` is bumped and old caches are
-automatically re-parsed on next upload. If something still looks outdated
-(e.g., trajectories/loadout), re-upload via the loader to force a re-parse.
+automatically re-parsed on next upload. Demos already in the library that an
+older version parsed are tagged **outdated**: click **Update** in the library
+(or "Update them" on the Highlights tab) to re-parse them from the original
+file the server kept — no re-upload needed. Demos whose file is no longer
+stored can only be updated by uploading them again.
+
+Demos stored with **no rounds** are tagged outdated too: that is what an old
+demoparser2 leaves behind for a demo from a newer CS2 build (e.g. CS2 build
+14197, Nov 2026, needs demoparser2 0.42.2+). New parses that read no rounds
+fail with a clear message instead of storing an empty match. After a CS2
+update breaks parsing, bump `demoparser2` in `backend/requirements.txt`, then
+**Update** the affected demos.
 
 ---
 
@@ -266,7 +276,8 @@ automatically re-parsed on next upload. If something still looks outdated
 ### Demos
 - `POST /api/demos/upload`
 - `GET /api/parse-status/{job_id}` (SSE)
-- `GET /api/demos` — list cached
+- `GET /api/demos` — list cached (each with `outdated` / `reparsable`)
+- `POST /api/demos/{id}/reparse` — re-parse from the stored original file
 - `DELETE /api/demos/{id}`
 - `GET /api/demos/{id}/rounds`
 - `GET /api/demos/{id}/players`

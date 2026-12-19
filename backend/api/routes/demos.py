@@ -37,6 +37,7 @@ from db.database import (
     get_connection,
     store_demo,
 )
+from parser.demo_parser import UnsupportedDemoError
 
 from ._shared import (
     _DEMO_STORE,
@@ -153,7 +154,9 @@ async def upload_demo(
     return await start_parse_job(dem_path, _clean_demo_name(file.filename or ""), force=force)
 
 
-async def start_parse_job(dem_path: Path, filename: str, *, force: bool = False) -> dict:
+async def start_parse_job(
+    dem_path: Path, filename: str, *, force: bool = False, demo_id: str | None = None
+) -> dict:
     """Hash a local ``.dem``, seed a parse job, honour the cache, and schedule
     the background parse when needed.
 
@@ -166,7 +169,10 @@ async def start_parse_job(dem_path: Path, filename: str, *, force: bool = False)
 
     # Hashing reads up to 8 MB of the file — keep it off the event loop.
     loop = asyncio.get_event_loop()
-    demo_id = await loop.run_in_executor(None, file_hash, dem_path)
+    # A re-parse passes the existing id: demos stored before file_hash changed
+    # (commit 38d9769) have ids the current hash would never reproduce.
+    if demo_id is None:
+        demo_id = await loop.run_in_executor(None, file_hash, dem_path)
     job_id = str(uuid.uuid4())
 
     _parse_jobs[job_id] = {
@@ -276,6 +282,15 @@ async def _parse_task(
                 "demo_id": demo_id,
                 "filename": filename,
                 "map_name": parsed.match_info.map_name,
+            }
+        except UnsupportedDemoError as exc:
+            logger.warning("Parse produced no rounds for job %s: %s", job_id, exc)
+            _parse_jobs[job_id] = {
+                "status": "error",
+                "progress": 0.0,
+                "message": str(exc),
+                "demo_id": demo_id,
+                "filename": filename,
             }
         except MemoryError:
             logger.exception("Parse OOM for job %s", job_id)
@@ -421,24 +436,72 @@ async def parse_status_stream(job_id: str):
 # ---------------------------------------------------------------------------
 
 
+def _with_version_info(row: dict) -> dict:
+    """Add ``outdated`` (should be re-parsed: an older parser version made it,
+    or it was stored with no rounds — a demo an outdated demoparser2 could not
+    read) and ``reparsable`` (the original file is stored, so it can be
+    re-parsed without uploading it again)."""
+    from parser.demo_parser import PARSER_VERSION
+
+    try:
+        version = json.loads(row.pop("meta_json", None) or "{}").get("parser_version", 0)
+    except (ValueError, AttributeError):
+        version = 0
+    has_rounds = bool(row.pop("round_count", 1))
+    row["outdated"] = version != PARSER_VERSION or not has_rounds
+    row["reparsable"] = _demo_file_path(row["id"]).exists()
+    return row
+
+
 @router.get("/demos")
 async def list_demos():
     async with get_connection() as conn:
         cur = await conn.execute(
-            "SELECT id, filename, map_name, tick_rate, total_ticks, parsed_at, file_size FROM demos"
+            "SELECT id, filename, map_name, tick_rate, total_ticks, parsed_at, file_size, "
+            "meta_json, (SELECT COUNT(*) FROM rounds r WHERE r.demo_id = d.id) AS round_count "
+            "FROM demos d"
         )
         rows = await cur.fetchall()
-    return [dict(r) for r in rows]
+    return [_with_version_info(dict(r)) for r in rows]
 
 
 @router.get("/demos/{demo_id}")
 async def get_demo(demo_id: str):
     async with get_connection() as conn:
-        cur = await conn.execute("SELECT * FROM demos WHERE id = ?", (demo_id,))
+        cur = await conn.execute(
+            "SELECT d.*, (SELECT COUNT(*) FROM rounds r WHERE r.demo_id = d.id) AS round_count "
+            "FROM demos d WHERE d.id = ?",
+            (demo_id,),
+        )
         row = await cur.fetchone()
     if not row:
         raise HTTPException(404, "Demo not found")
-    return dict(row)
+    return _with_version_info(dict(row))
+
+
+@router.post("/demos/{demo_id}/reparse")
+async def reparse_demo(demo_id: str):
+    """Re-parse a cached demo from its stored original file (no re-upload).
+
+    Used to bring demos parsed by an older parser version up to date. Returns
+    a parse job like /demos/upload; watch it via /parse-status/{job_id}.
+    """
+    async with get_connection() as conn:
+        cur = await conn.execute("SELECT filename FROM demos WHERE id = ?", (demo_id,))
+        row = await cur.fetchone()
+    if not row:
+        raise HTTPException(404, "Demo not found")
+    stored = _demo_file_path(demo_id)
+    if not stored.exists():
+        raise HTTPException(
+            409, "The original demo file is not stored on the server — upload it again."
+        )
+    # The parse task deletes its input when done, so parse a temporary copy.
+    _UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = _UPLOAD_DIR / f"{uuid.uuid4().hex}_reparse.dem"
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(None, shutil.copy2, stored, tmp_path)
+    return await start_parse_job(tmp_path, row["filename"], force=True, demo_id=demo_id)
 
 
 @router.delete("/demos/{demo_id}")

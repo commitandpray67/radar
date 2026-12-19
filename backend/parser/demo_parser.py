@@ -65,6 +65,26 @@ logger = logging.getLogger(__name__)
 PARSER_VERSION = 30
 
 
+class UnsupportedDemoError(Exception):
+    """The demo opened, but none of its rounds could be read.
+
+    Typically a demo recorded by a newer CS2 build than the installed
+    demoparser2 understands (e.g. CS2 build 14197, Nov 2026, made every
+    parse_event call fail in demoparser2 <= 0.42.1). Storing such a demo would
+    leave a match with players but no rounds or kills, so the parse fails with
+    this message instead.
+    """
+
+
+def _demoparser_version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("demoparser2")
+    except Exception:
+        return "unknown"
+
+
 # ---------------------------------------------------------------------------
 # Player roster
 # ---------------------------------------------------------------------------
@@ -174,6 +194,12 @@ def parse_demo(
     # ---- Rounds ------------------------------------------------------------
     _progress(0.05, "Extracting round boundaries")
     rounds = _extract_rounds(parser, tick_rate=tick_rate)
+    if not rounds:
+        raise UnsupportedDemoError(
+            "No rounds could be read from this demo. It was probably recorded by a "
+            "newer CS2 version than this app's demo parser (demoparser2 "
+            f"{_demoparser_version()}) supports. Update the app, then upload it again."
+        )
 
     # ---- Player roster -----------------------------------------------------
     _progress(0.15, "Extracting player roster")
