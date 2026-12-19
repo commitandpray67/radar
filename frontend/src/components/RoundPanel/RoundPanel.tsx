@@ -259,7 +259,11 @@ const RoundPanel: React.FC = () => {
       <div className={styles.empty}>
         <p>{demo ? 'No rounds found in this demo.' : 'No rounds loaded'}</p>
         {demo && (
-          <p className={styles.emptyHint}>Re-upload the demo to retry parsing.</p>
+          <p className={styles.emptyHint}>
+            The parser couldn&apos;t read it — usually a demo from a newer CS2 version.
+            Click <b>Load demo</b>, then <b>Update</b> next to it in the library
+            (or upload it again).
+          </p>
         )}
       </div>
     );

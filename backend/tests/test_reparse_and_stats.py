@@ -113,6 +113,19 @@ async def test_demo_list_reports_outdated_and_reparsable(stored_dir):
         assert "meta_json" not in rows["rp-old"]
         one = (await client.get("/api/demos/rp-old")).json()
         assert one["outdated"] is True and "meta_json" not in one
+        assert "round_count" not in one
+
+
+@pytest.mark.asyncio
+async def test_demo_stored_without_rounds_is_flagged_outdated():
+    # What an outdated demoparser2 left behind for demos from a newer CS2 build.
+    empty = _parsed([])
+    empty.rounds = []
+    await store_demo(empty, "rp-empty", "broken.dem")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        rows = {d["id"]: d for d in (await client.get("/api/demos")).json()}
+        assert rows["rp-empty"]["outdated"] is True
+        assert (await client.get("/api/demos/rp-empty")).json()["outdated"] is True
 
 
 @pytest.mark.asyncio
@@ -121,9 +134,15 @@ async def test_reparse_uses_the_stored_file(stored_dir, monkeypatch):
     (stored_dir / "rp-file.dem").write_bytes(b"HL2DEMO-bytes")
     calls = []
 
-    async def fake_start(dem_path, filename, *, force=False):
+    async def fake_start(dem_path, filename, *, force=False, demo_id=None):
         calls.append(
-            (dem_path.read_bytes(), filename, force, dem_path != stored_dir / "rp-file.dem")
+            (
+                dem_path.read_bytes(),
+                filename,
+                force,
+                dem_path != stored_dir / "rp-file.dem",
+                demo_id,
+            )
         )
         return {"job_id": "j1", "demo_id": "rp-file", "cached": False}
 
@@ -132,7 +151,9 @@ async def test_reparse_uses_the_stored_file(stored_dir, monkeypatch):
         resp = await client.post("/api/demos/rp-file/reparse")
         assert resp.status_code == 200 and resp.json()["job_id"] == "j1"
         # Parsed a temporary copy (the parse task deletes its input), forced.
-        assert calls == [(b"HL2DEMO-bytes", "match.dem", True, True)]
+        # ...and kept the demo's id rather than re-hashing the file (ids of demos
+        # stored before the file_hash change differ from today's hash).
+        assert calls == [(b"HL2DEMO-bytes", "match.dem", True, True, "rp-file")]
         assert (stored_dir / "rp-file.dem").exists()
 
         assert (await client.post("/api/demos/missing/reparse")).status_code == 404
@@ -154,3 +175,44 @@ async def test_scoreboard_counts_exit_frags():
     assert me["multikills"]["3"] == 1
     victim = next(r for r in rows if r["player_id"] == 13)
     assert victim["deaths"] == 1
+
+
+def test_parse_demo_fails_loudly_when_no_rounds_can_be_read(tmp_path, monkeypatch):
+    """A demoparser2 that cannot read a newer CS2 build makes every parse_event
+    call raise; that must fail the parse, not store a demo with no rounds."""
+    import demoparser2
+
+    from parser import demo_parser
+
+    class BrokenParser:
+        def __init__(self, path):
+            pass
+
+        def parse_header(self):
+            return {"map_name": "de_dust2", "playback_ticks": 1000, "playback_time": 15.6}
+
+        def parse_event(self, *a, **k):
+            raise Exception("IllegalPathOp")
+
+    monkeypatch.setattr(demoparser2, "DemoParser", BrokenParser)
+    dem = tmp_path / "new.dem"
+    dem.write_bytes(b"PBDEMS2")
+    with pytest.raises(demo_parser.UnsupportedDemoError, match="newer CS2 version"):
+        demo_parser.parse_demo(dem)
+
+
+@pytest.mark.asyncio
+async def test_parse_job_reports_unsupported_demo_message(tmp_path, monkeypatch):
+    from api.routes._shared import _parse_jobs
+    from parser import demo_parser
+
+    def boom(*a, **k):
+        raise demo_parser.UnsupportedDemoError("No rounds could be read from this demo.")
+
+    monkeypatch.setattr(demo_parser, "parse_demo", boom)
+    dem = tmp_path / "x.dem"
+    dem.write_bytes(b"PBDEMS2")
+    _parse_jobs["job-u"] = {"status": "pending"}
+    await demos_routes._parse_task("job-u", "demo-u", dem, "x.dem")
+    assert _parse_jobs["job-u"]["status"] == "error"
+    assert _parse_jobs["job-u"]["message"] == "No rounds could be read from this demo."

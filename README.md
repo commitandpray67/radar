@@ -262,6 +262,13 @@ older version parsed are tagged **outdated**: click **Update** in the library
 file the server kept — no re-upload needed. Demos whose file is no longer
 stored can only be updated by uploading them again.
 
+Demos stored with **no rounds** are tagged outdated too: that is what an old
+demoparser2 leaves behind for a demo from a newer CS2 build (e.g. CS2 build
+14197, Nov 2026, needs demoparser2 0.42.2+). New parses that read no rounds
+fail with a clear message instead of storing an empty match. After a CS2
+update breaks parsing, bump `demoparser2` in `backend/requirements.txt`, then
+**Update** the affected demos.
+
 ---
 
 ## API overview
